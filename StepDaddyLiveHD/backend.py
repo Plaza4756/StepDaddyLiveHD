@@ -1,5 +1,6 @@
 import os
 import asyncio
+import logging
 from StepDaddyLiveHD.step_daddy import StepDaddy, Channel
 from fastapi import Response, status, FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
@@ -9,6 +10,8 @@ import random
 import curl_cffi.requests
 import zlib
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 fastapi_app = FastAPI()
 step_daddy = StepDaddy()
@@ -413,6 +416,11 @@ async def update_channels():
             await asyncio.sleep(random.randint(1700, 2000))
         except asyncio.CancelledError:
             continue
+        except Exception as e:
+            # A transient failure (e.g. DNS/network not ready at boot) must not kill
+            # this loop forever, or the channel list stays empty until a manual restart.
+            logger.error(f"Failed to update channels, retrying in 30s: {e}")
+            await asyncio.sleep(30)
 
 
 def get_channels():
