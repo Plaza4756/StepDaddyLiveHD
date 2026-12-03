@@ -110,6 +110,41 @@ def test_rollover_edges():
     assert [starts[t] for t in "efgh"] == [at(21, 22), at(22, 2), at(22, 23), at(23, 1)]
 
 
+def test_night_only_category_moves_to_the_coming_night():
+    # DLHD on 2026-12-03 02:08 UTC: every NBA game under "Wednesday 02nd Dec"
+    # was after midnight, so there was no earlier game to roll over from.
+    page = _schedule_page(("Wednesday 02nd Dec 2026 - Schedule Time UK GMT", {
+        "NBA Basketball 🏀": [("00:00", "Early", "1"), ("01:00", "Raptors vs Spurs", "11"),
+                              ("03:30", "Late", "2")],
+        "Women's College Basketball 🏀": [("16:00", "Day game", "3")],  # daytime: never moved
+        "ECHL Ice Hockey 🏒": [("03:30", "Carryover", "4"), ("23:30", "Evening", "5"),
+                              ("00:00", "Night", "6")],  # anchored by its own rollover
+    }))
+    dec = lambda day, h, m=0: datetime(2026, 12, day, h, m, tzinfo=UTC)  # noqa: E731
+
+    tonight = {e.title: e.start for e in parse_schedule(page, now=dec(3, 2, 8))}
+    assert tonight["Raptors vs Spurs"] == dec(3, 1)
+    assert (tonight["Early"], tonight["Late"]) == (dec(3, 0), dec(3, 3, 30))
+    assert tonight["Day game"] == dec(2, 16)
+    assert (tonight["Carryover"], tonight["Evening"], tonight["Night"]) == (dec(2, 3, 30), dec(2, 23, 30), dec(3, 0))
+
+    # Already the coming night by the listed day's afternoon...
+    assert {e.title: e.start for e in parse_schedule(page, now=dec(2, 18))}["Raptors vs Spurs"] == dec(3, 1)
+    # ...but while the listed day's own small hours could still be live, keep them.
+    assert {e.title: e.start for e in parse_schedule(page, now=dec(2, 5))}["Raptors vs Spurs"] == dec(2, 1)
+    # Without a clock nothing moves.
+    assert {e.title: e.start for e in parse_schedule(page)}["Raptors vs Spurs"] == dec(2, 1)
+
+
+def test_night_only_category_gets_a_slot_while_live():
+    page = _schedule_page(("Wednesday 02nd Dec 2026 - Schedule Time UK GMT", {
+        "NBA Basketball 🏀": [("00:00", "Early", "1"), ("01:00", "Raptors vs Spurs", "11")]}))
+    now = datetime(2026, 12, 3, 2, 8, tzinfo=UTC)
+    p = SlotPlanner(EventSettings(slots=2))
+    p.set_events(parse_schedule(page, now=now), now)
+    assert "Raptors vs Spurs" in {a.event.title for a in p.assignments(now)}
+
+
 def test_legacy_schedule_reuses_dlhd_title_for_rolled_events():
     sun_22 = "Sunday 22nd Nov 2026 - Schedule Time UK GMT"
     page = _schedule_page(

@@ -11,6 +11,7 @@ import html
 import time
 import logging
 import asyncio
+from datetime import datetime, timezone
 from playwright.async_api import async_playwright
 
 logging.basicConfig(
@@ -508,7 +509,7 @@ class StepDaddy:
             url=f"{self._base_url}/", headers=self._headers(), timeout=30)
         if response.status_code != 200:
             raise Exception(f"Schedule page failed with code {response.status_code}")
-        self.events = parse_schedule(response.text)
+        self.events = parse_schedule(response.text, now=datetime.now(timezone.utc))
 
     async def schedule(self):
         if not self.events:
