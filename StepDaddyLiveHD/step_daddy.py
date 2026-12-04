@@ -233,6 +233,8 @@ class StepDaddy:
                        "jgzhmyaa.com",
                        "omlbczrgpp.com",
                        "online",
+                       "cfd",
+                       "rest",
                        "jwpltx.com",
                        "connatix.com",
                        "33across.com",
@@ -248,7 +250,10 @@ class StepDaddy:
                        "dhmjikiixeq.com",
                        "zqaeuutwesr.com",
                        "ctnwuswpxgr.com",
-                       "ftesywpao.com"]
+                       "ftesywpao.com",
+                       "livenswhacked.com",
+                       "rkklrfqjvpe.com",
+                       "ghjlpclugjg.com"]
             # Block the domain and all subdomains and paths
             for domain in BLOCKED:
                 await context.route(f"**://{domain}/**", lambda route: route.abort())
@@ -268,7 +273,7 @@ class StepDaddy:
             pattern = re.compile("^" + re.escape(playlist_token_url_pattern))
             async with page.expect_response(
                 lambda r: pattern.match(r.url) is not None and r.status == 200,
-                timeout=20000
+                timeout=30000
             ) as poll_token_url:
                 await page.goto(url)
             token_found = await poll_token_url.value
@@ -278,7 +283,6 @@ class StepDaddy:
         except Exception as e:
             logger.info(f"Error: {e}")
         finally:
-            await browser.close()
             await pw.stop()
             await self._session.post(f"{config.cdp_host}/fingerprint/12345/close")
             self._cf_verification_started = 0
