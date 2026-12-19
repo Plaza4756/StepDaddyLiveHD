@@ -37,7 +37,7 @@ class StepDaddy:
         else:
             self._session = AsyncSession(
                 impersonate="chrome146", retry=strategy, allow_redirects="safe")
-        self._base_url = "https://thedaddy.li"
+        self._base_url = "https://dlstreams.pk"
         self.channels = []
         with open("StepDaddyLiveHD/meta.json", "r") as f:
             self._meta = json.load(f)
@@ -253,7 +253,15 @@ class StepDaddy:
                        "ftesywpao.com",
                        "livenswhacked.com",
                        "rkklrfqjvpe.com",
-                       "ghjlpclugjg.com"]
+                       "ghjlpclugjg.com",
+                       "iyiitjnhntnvcl.com",
+                       "juoyvreicje.com",
+                       "zkpydrudyaxq.com",
+                       "yamaexchange.com",
+                       "yzsknvbeggwza.com",
+                       "justestslacked.com",
+                       "zjdzkzkt.com",
+                       "nqvitcrts.com"]
             # Block the domain and all subdomains and paths
             for domain in BLOCKED:
                 await context.route(f"**://{domain}/**", lambda route: route.abort())
