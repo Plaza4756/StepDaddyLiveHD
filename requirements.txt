@@ -1,6 +1,6 @@
-reflex==0.12.1
+reflex==0.12.1.post1
 curl-cffi==0.17.1
 python-dateutil==2.9.0.post0
-fastapi==0.168.3
+fastapi==0.168.4
 cryptography==50.0.2
 playwright==1.59.0
