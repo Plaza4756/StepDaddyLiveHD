@@ -5,7 +5,7 @@ import json
 import struct
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import zlib
-from typing import Optional
+import gzip
 
 key_bytes = os.urandom(64)
 
@@ -95,292 +95,262 @@ def custom_aes_decrypt(line: str, b64key: str, seq: int) -> str:
     plaintext = decryptor.update(sealed) + decryptor.finalize()
     return plaintext.decode("utf-8")
 
-# --------------------------------------------------------------------------
-# Constants
-# --------------------------------------------------------------------------
-
-# TIKTIKTSGZ - gzip-compressed MPEG-TS follows the marker
-MAGIC_TS_GZ = b"TIKTIKTSGZ"
-# TIKTIKRAW  - raw MPEG-TS follows the marker
-MAGIC_TS_RAW = b"TIKTIKRAW"
-# TIKTIKPX   - marker embedded in decoded PNG pixels
-MAGIC_PIX = b"TIKTIKPX"
-
-TS_SYNC = 0x47          # MPEG-TS sync byte
-TS_PACKET_SIZE = 0xBC  # 188 bytes
+# Custom media segment decode logic
+SYNC, PACKET = 0x47, 188
+TGIF, TPIX = b"TIKTIKGF", b"TIKTIKPX"
+TRAW, TSGZ = b"TIKTIKRAW", b"TIKTIKTSGZ"
 
 
-# --------------------------------------------------------------------------
-# Decompression helpers
-# --------------------------------------------------------------------------
-
-def gunzip(data: bytes) -> bytes:
-    return zlib.decompress(bytes(data), 16 + zlib.MAX_WBITS)
+class UnwrapError(ValueError):
+    pass
 
 
-def inflate_zlib(data: bytes) -> bytes:
-    return zlib.decompress(bytes(data))
+def _looks_like_ts(d):
+    return len(d) > PACKET and d[0] == SYNC and d[PACKET] == SYNC
 
 
-def paeth(a: int, b: int, c: int) -> int:
-    p = a + b - c
-    pa = abs(p - a)
-    pb = abs(p - b)
-    pc = abs(p - c)
-    if pa <= pb and pa <= pc:
-        return a
-    if pb <= pc:
-        return b
-    return c
-
-
-# --------------------------------------------------------------------------
-# Container probes
-# --------------------------------------------------------------------------
-
-def webp_exif_ts(data: bytes) -> Optional[bytes]:
-    if len(data) < 0x10:
+def _length_prefixed_gzip(buf, marker):
+    pos = buf.find(marker)
+    if pos < 0 or pos + 12 > len(buf):
         return None
-    if data[0:4] != b"RIFF" or data[8:12] != b"WEBP":
+    size = struct.unpack_from(">I", buf, pos + 8)[0]
+    blob = buf[pos + 12:pos + 12 + size]
+    if not size or len(blob) != size or blob[:2] != b"\x1f\x8b":
         return None
-
-    pos = 0x0C
-    while pos + 8 <= len(data):
-        chunk_type = data[pos:pos + 4]
-        chunk_size = int.from_bytes(data[pos + 4:pos + 8], "little")
-        pos += 8
-        if chunk_size < 0 or pos + chunk_size > len(data):
-            return None
-        if chunk_type == b"EXIF":
-            payload = data[pos:pos + chunk_size]
-            # A valid payload starts with the TS sync byte and repeats it 188
-            # bytes later (i.e. the next packet).
-            if len(payload) > TS_PACKET_SIZE \
-                    and payload[0] == TS_SYNC \
-                    and payload[TS_PACKET_SIZE] == TS_SYNC:
-                return payload
-            return None
-        # RIFF chunks are word aligned: pad odd-sized chunks with one byte.
-        pos += chunk_size + (chunk_size & 1)
-
-    return None
+    out = gzip.decompress(blob)
+    return out if out[:1] == b"G" else None
 
 
-def png_iend_ts(data: bytes) -> Optional[bytes]:
-    if len(data) < 0x10 or data[0] != 0x89 or data[1] != 0x50:  # '\\x89P'
-        return None
-
-    pos = 0x08
-    while pos + 8 <= len(data):
-        chunk_len = int.from_bytes(data[pos:pos + 4], "big")
-        if chunk_len > len(data) - pos - 12:
-            return None
-        chunk_type = data[pos + 4:pos + 8]
-        pos += 8 + chunk_len + 4
-        if chunk_type == b"IEND":
-            if pos < len(data) \
-                    and data[pos] == TS_SYNC \
-                    and pos + TS_PACKET_SIZE < len(data) \
-                    and data[pos + TS_PACKET_SIZE] == TS_SYNC:
-                return data[pos:]
-            return None
-
-    return None
-
-
-# --------------------------------------------------------------------------
-# PNG decoding (pixel steganography path)
-# --------------------------------------------------------------------------
-
-def png_rgb(data: bytes) -> Optional[bytes]:
-    if len(data) < 8 or data[0] != 0x89 or data[1] != 0x50:
-        return None
-
-    width = height = 0
-    bit_depth = colour_type = interlace = 0
-    idat = bytearray()
-
-    pos = 0x08
-    while pos + 8 <= len(data):
-        chunk_len = int.from_bytes(data[pos:pos + 4], "big")
-        if chunk_len > len(data) - pos - 12:
-            return None
-        chunk_type = data[pos + 4:pos + 8]
-        if chunk_type == b"IHDR":
-            chunk = data[pos + 8:pos + 8 + chunk_len]
-            width = int.from_bytes(chunk[0:4], "big")
-            height = int.from_bytes(chunk[4:8], "big")
-            bit_depth = chunk[8]
-            colour_type = chunk[9]
-            interlace = chunk[12]
-        elif chunk_type == b"IDAT":
-            idat += data[pos + 8:pos + 8 + chunk_len]
-        elif chunk_type == b"IEND":
+# ---------- GIF ----------
+def _gif_lzw(min_size, data, limit):
+    clear, end = 1 << min_size, (1 << min_size) + 1
+    base = [bytes([i & 0xFF]) for i in range(clear)] + [None, None]
+    table, width, prev = base[:], min_size + 1, None
+    out, bits, nbits, pos = bytearray(), 0, 0, 0
+    while len(out) < limit:
+        while nbits < width and pos < len(data):
+            bits |= data[pos] << nbits
+            nbits += 8
+            pos += 1
+        if nbits < width:
             break
-        pos += 12 + chunk_len
-
-    if not width or not height or bit_depth != 8 or interlace \
-            or (colour_type != 2 and colour_type != 6):
-        return None
-
-    raw = inflate_zlib(bytes(idat))
-
-    bpp = 4 if colour_type == 6 else 3
-    stride = width * bpp
-    out = bytearray(width * height * 3)
-
-    prev = bytes(stride)      # previously reconstructed scanline
-    off = 0                   # read cursor into `raw`
-    dst = 0                   # write cursor into `out`
-
-    for _ in range(height):
-        if off + 1 + stride > len(raw):
-            return None
-        ftype = raw[off]
-        line = raw[off + 1:off + 1 + stride]
-        off += 1 + stride
-
-        if ftype == 0:                                    # filter: None
-            if colour_type == 2:
-                out[dst:dst + stride] = line
-            else:
-                j = dst
-                for i in range(0, stride, 4):
-                    out[j] = line[i]
-                    out[j + 1] = line[i + 1]
-                    out[j + 2] = line[i + 2]
-                    j += 3
-            dst += width * 3
-            prev = line
+        code = bits & ((1 << width) - 1)
+        bits >>= width
+        nbits -= width
+        if code == end:
+            break
+        if code == clear:
+            table, width, prev = base[:], min_size + 1, None
             continue
-
-        cur = bytearray(stride)
-        for i in range(stride):
-            left = cur[i - bpp] if i >= bpp else 0
-            up = prev[i]
-            upleft = prev[i - bpp] if i >= bpp else 0
-            x = line[i]
-            if ftype == 1:        # Sub
-                x += left
-            elif ftype == 2:      # Up
-                x += up
-            elif ftype == 3:      # Average
-                x += (left + up) >> 1
-            elif ftype == 4:      # Paeth
-                x += paeth(left, up, upleft)
-            else:
-                return None
-            cur[i] = x & 0xFF
-
-        if colour_type == 2:
-            out[dst:dst + stride] = cur
-            dst += stride
+        if prev is None:
+            if code >= len(table) or table[code] is None:
+                break
+            prev = table[code]
+            out += prev
+            continue
+        if code < len(table) and table[code] is not None:
+            entry = table[code]
+        elif code == len(table):
+            entry = prev + prev[:1]
         else:
-            for i in range(0, stride, 4):
-                out[dst] = cur[i]
-                out[dst + 1] = cur[i + 1]
-                out[dst + 2] = cur[i + 2]
-                dst += 3
-        prev = bytes(cur)
+            break
+        out += entry
+        table.append(prev + entry[:1])
+        if len(table) == 1 << width and width < 12:
+            width += 1
+        prev = entry
+    return bytes(out[:limit])
 
+
+def _gif_pixels(b):
+    if len(b) < 14 or b[:6] not in (b"GIF87a", b"GIF89a"):
+        return None
+    pos, gct = 13, None
+    if b[10] & 0x80:
+        n = 3 << ((b[10] & 7) + 1)
+        gct, pos = b[pos:pos + n], pos + n
+
+    def sub_blocks(p):
+        parts = []
+        while p < len(b):
+            n = b[p]
+            p += 1
+            if not n:
+                break
+            parts.append(b[p:p + n])
+            p += n
+        return b"".join(parts), p
+
+    while pos < len(b):
+        tag = b[pos]
+        pos += 1
+        if tag == 0x21:                      # extension block: skip
+            _, pos = sub_blocks(pos + 1)
+            continue
+        if tag != 0x2C:                      # trailer or unknown
+            return None
+        w, h = struct.unpack_from("<HH", b, pos + 4)
+        flags = b[pos + 8]
+        pos += 9
+        palette = gct
+        if flags & 0x80:
+            n = 3 << ((flags & 7) + 1)
+            palette, pos = b[pos:pos + n], pos + n
+        if not palette:
+            return None
+        min_size = b[pos]
+        data, _ = sub_blocks(pos + 1)
+        idx = _gif_lzw(min_size, data, w * h)
+        if len(idx) < w * h:
+            return None
+        if flags & 0x40:                     # de-interlace
+            fixed, src = bytearray(w * h), 0
+            for start, step in ((0, 8), (4, 8), (2, 4), (1, 2)):
+                for y in range(start, h, step):
+                    fixed[y * w:(y + 1) * w] = idx[src:src + w]
+                    src += w
+            idx = fixed
+        return bytes(palette[i * 3] if i * 3 < len(palette) else 0 for i in idx)
+    return None
+
+
+def _gif_ts(b):
+    px = _gif_pixels(b)
+    if not px:
+        return None
+    # Undo escaping: FF 01 -> FF, FF 02 -> 31, FF xx -> xx
+    out, i = bytearray(), 0
+    while i < len(px):
+        v = px[i]
+        if v == 0xFF and i + 1 < len(px):
+            i += 1
+            v = {1: 0xFF, 2: 0x31}.get(px[i], px[i])
+        out.append(v)
+        i += 1
+    return _length_prefixed_gzip(bytes(out), TGIF)
+
+
+# ---------- WebP ----------
+def _webp_exif_ts(b):
+    if len(b) < 16 or b[:4] != b"RIFF" or b[8:12] != b"WEBP":
+        return None
+    pos = 12
+    while pos + 8 <= len(b):
+        kind, size = struct.unpack_from("<4sI", b, pos)
+        pos += 8
+        if pos + size > len(b):
+            return None
+        if kind == b"EXIF":
+            d = b[pos:pos + size]
+            return d if _looks_like_ts(d) else None
+        pos += size + (size & 1)
+    return None
+
+
+# ---------- PNG ----------
+def _png_chunks(b):
+    pos = 8
+    while pos + 8 <= len(b):
+        size, kind = struct.unpack_from(">I4s", b, pos)
+        if size > len(b) - pos - 12:
+            raise UnwrapError("truncated PNG chunk")
+        yield kind, b[pos + 8:pos + 8 + size], pos + 12 + size
+        pos += 12 + size
+
+
+def _png_iend_ts(b):
+    for kind, _, end in _png_chunks(b):
+        if kind == b"IEND":
+            tail = b[end:]
+            return tail if _looks_like_ts(tail) else None
+    return None
+
+
+def _paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    return a if pa <= pb and pa <= pc else b if pb <= pc else c
+
+
+def _png_rgb(b):
+    header, idat = None, bytearray()
+    for kind, data, _ in _png_chunks(b):
+        if kind == b"IHDR":
+            header = struct.unpack(">IIBBBBB", data)
+        elif kind == b"IDAT":
+            idat += data
+        elif kind == b"IEND":
+            break
+    if not header:
+        return None
+    w, h, depth, color, _, _, interlace = header
+    if not w or not h or depth != 8 or interlace or color not in (2, 6):
+        return None
+    bpp = 4 if color == 6 else 3
+    stride = w * bpp
+    raw = zlib.decompress(bytes(idat))
+    prev, out, pos = bytearray(stride), bytearray(), 0
+    for _ in range(h):
+        if pos + 1 + stride > len(raw):
+            return None
+        ftype = raw[pos]
+        row = bytearray(raw[pos + 1:pos + 1 + stride])
+        pos += 1 + stride
+        if ftype > 4:
+            return None
+        if ftype:
+            for x in range(stride):
+                left = row[x - bpp] if x >= bpp else 0
+                up = prev[x]
+                corner = prev[x - bpp] if x >= bpp else 0
+                pred = (left if ftype == 1 else up if ftype == 2 else
+                        (left + up) >> 1 if ftype == 3 else _paeth(left, up, corner))
+                row[x] = (row[x] + pred) & 0xFF
+        if bpp == 3:
+            out += row
+        else:                                # drop alpha
+            rgb = bytearray(w * 3)
+            for c in range(3):
+                rgb[c::3] = row[c::4]
+            out += rgb
+        prev = row
     return bytes(out)
 
 
-def find_pixel(rgb: Optional[bytes]) -> int:
-    if not rgb or len(rgb) < 0x0C:
-        return -1
-    for i in range(len(rgb) - 7):
-        if rgb[i] != MAGIC_PIX[0]:
-            continue
-        if rgb[i:i + len(MAGIC_PIX)] == MAGIC_PIX:
-            return i
-    return -1
+# ---------- dispatcher ----------
+def unwrap_now(b: bytes) -> bytes:
+    if len(b) >= 6 and b[:4] == b"GIF8":
+        ts = _gif_ts(b)
+        if ts:
+            return ts
+        raise UnwrapError("TS payload not found")
 
+    ts = _webp_exif_ts(b)
+    if ts:
+        return ts
 
-def unwrap_pixels(data: bytes) -> Optional[bytes]:
-    rgb = png_rgb(data)
-    idx = find_pixel(rgb)
-    if rgb is None or idx < 0 or idx + 12 > len(rgb):
-        return None
+    if len(b) >= 8 and b[:2] == b"\x89P":
+        ts = _png_iend_ts(b)
+        if ts:
+            return ts
+        rgb = _png_rgb(b)
+        ts = _length_prefixed_gzip(rgb, TPIX) if rgb else None
+        if ts:
+            return ts
+        raise UnwrapError("TS payload not found")
 
-    size = int.from_bytes(rgb[idx + 8:idx + 12], "big")
-    if size <= 0 or idx + 12 + size > len(rgb):
-        return None
+    pos = b.find(TRAW)
+    while pos >= 0:
+        tail = b[pos + len(TRAW):]
+        if tail[:1] == b"G":
+            return tail
+        pos = b.find(TRAW, pos + 1)
 
-    blob = rgb[idx + 12:idx + 12 + size]
-    if len(blob) < 2 or blob[0] != 0x1F or blob[1] != 0x8B:
-        return None
+    pos = b.find(TSGZ)
+    if pos >= 0 and pos + len(TSGZ) < len(b):
+        return gzip.decompress(b[pos + len(TSGZ):])
 
-    try:
-        out = gunzip(blob)
-    except zlib.error:
-        return None
-
-    if not out or out[0] != TS_SYNC:
-        return None
-    return out
-
-
-# --------------------------------------------------------------------------
-# Top level segment unwrapping
-# --------------------------------------------------------------------------
-
-def unwrap_segment(data: bytes) -> bytes:
-    data = bytes(data)
-
-    # 1. WebP with an EXIF chunk carrying the TS.
-    hit = webp_exif_ts(data)
-    if hit:
-        return hit
-
-    # 2. PNG with the TS appended after IEND.
-    hit = png_iend_ts(data)
-    if hit:
-        return hit
-
-    # 3. PNG with the TS hidden in the decoded pixels.
-    is_png = len(data) >= 8 and data[0] == 0x89 and data[1] == 0x50
-    if is_png:
-        try:
-            hit = unwrap_pixels(data)
-        except zlib.error:
-            # We catch every failure of the pixel path and report the
-            # generic "TS payload not found".
-            hit = None
-        if hit:
-            return hit
-        raise ValueError("TS payload not found")
-
-    # 4. "TIKTIKRAW" marker followed by the raw TS.
-    for i in range(len(data) - len(MAGIC_TS_RAW)):
-        if data[i:i + len(MAGIC_TS_RAW)] == MAGIC_TS_RAW:
-            payload = data[i + len(MAGIC_TS_RAW):]
-            if payload and payload[0] == TS_SYNC:
-                return payload
-
-    # 5. "TIKTIKTSGZ" marker followed by a gzip-compressed TS.
-    for i in range(len(data) - len(MAGIC_TS_GZ)):
-        if data[i:i + len(MAGIC_TS_GZ)] == MAGIC_TS_GZ:
-            return gunzip(data[i + len(MAGIC_TS_GZ):])
-
-    # 6. Fall back to scanning for the MPEG-TS sync pattern: 0x47 at offset
-    #    i and again at i+188 (the start of the next 188-byte packet).
-    for i in range(len(data) - TS_PACKET_SIZE):
-        if data[i] == TS_SYNC and data[i + TS_PACKET_SIZE] == TS_SYNC:
-            return data[i:]
-    raise ValueError("TS payload not found")
-
-
-def unwrap_now(data: bytes) -> bytes:
-    if not isinstance(data, (bytes, bytearray, memoryview)):
-        return data
-    data = bytes(data)
-
-    try:
-        out = unwrap_segment(data)
-    except zlib.error:
-        return data
-
-    if not out or out[0] != TS_SYNC:
-        return data
-    return out
+    for i in range(len(b) - PACKET):         # last resort: find TS sync bytes
+        if b[i] == SYNC and b[i + PACKET] == SYNC:
+            return b[i:]
+    raise UnwrapError("TS payload not found")
