@@ -261,7 +261,12 @@ class StepDaddy:
                        "yzsknvbeggwza.com",
                        "justestslacked.com",
                        "zjdzkzkt.com",
-                       "nqvitcrts.com"]
+                       "nqvitcrts.com",
+                       "ntwkbc42.com",
+                       "fvpcsflnya.com",
+                       "kqulinyfwbkyef.com",
+                       "cloudfront.net",
+                       "lspukcllqwazhc.com"]
             # Block the domain and all subdomains and paths
             for domain in BLOCKED:
                 await context.route(f"**://{domain}/**", lambda route: route.abort())
