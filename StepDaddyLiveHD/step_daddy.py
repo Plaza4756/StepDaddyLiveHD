@@ -10,7 +10,7 @@ import html
 import time
 import logging
 import asyncio
-from playwright.async_api import async_playwright
+from camoucat.async_api import AsyncCamoucat
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,17 +33,17 @@ class StepDaddy:
             count=3, delay=0.5, jitter=0.1, backoff="exponential")
         if socks5 != "":
             self._session = AsyncSession(
-                proxy="socks5://" + socks5, impersonate="chrome146", retry=strategy, allow_redirects="safe")
+                proxy="socks5://" + socks5, impersonate="firefox160", retry=strategy, allow_redirects="safe")
         else:
             self._session = AsyncSession(
-                impersonate="chrome146", retry=strategy, allow_redirects="safe")
+                impersonate="firefox160", retry=strategy, allow_redirects="safe")
         self._base_url = "https://dlstreams.pk"
         self.channels = []
         with open("StepDaddyLiveHD/meta.json", "r") as f:
             self._meta = json.load(f)
         self._cache = {}  # To cache server url
         self._cf_verification_started = 0
-        self._ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+        self._ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
 
     def _headers(self, referer: str = None, origin: str = None):
         if referer is None:
@@ -59,9 +59,6 @@ class StepDaddy:
             origin_com = urlparse(origin)
             origin = f"{origin_com.scheme}://{origin_com.netloc}"
             headers["origin"] = origin
-        if ("Windows" in self._ua):
-            headers["sec-ch-ua-platform"] = '"Windows"'
-            headers["sec-ch-ua"] = '"Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"'
         return headers
 
     async def load_channels(self):
@@ -216,88 +213,26 @@ class StepDaddy:
         try:
             self._cf_verification_started = 1
             logger.info("Cloudflare turnstile verification started...")
-            pw = await async_playwright().start()
-            browser = await pw.chromium.connect_over_cdp(f"{config.cdp_host}?fingerprint=12345")
-            context = await browser.new_context()
+            async with AsyncCamoucat(headless="virtual", os="windows", i_know_what_im_doing=True) as browser:
+                def handle_response(response):
+                    logger.info(f"Camoucat:{response.url} with code:{response.status}")
+                page = await browser.new_page()
+                page.on("response", handle_response)
+                await page.goto(self._base_url)
+                await asyncio.sleep(0.1)
 
-            BLOCKED = ["histats.com",
-                       "llvpn.com",
-                       "site",
-                       "adsco.re",
-                       "xadsmart.com",
-                       "rapidadexchange.com",
-                       "thirstacock.com",
-                       "profitableratecpmnetwork.com",
-                       "usrpubtrck.com",
-                       "ntwkbc21.com",
-                       "jgzhmyaa.com",
-                       "omlbczrgpp.com",
-                       "online",
-                       "cfd",
-                       "rest",
-                       "jwpltx.com",
-                       "connatix.com",
-                       "33across.com",
-                       "entitlements.jwplayer.com",
-                       "space",
-                       "fxzwuhag.com",
-                       "gstatic.com",
-                       "shop",
-                       "utvjpspowjctw.com",
-                       "website",
-                       "lsfkadmo.com",
-                       "uzlycrnh.com",
-                       "dhmjikiixeq.com",
-                       "zqaeuutwesr.com",
-                       "ctnwuswpxgr.com",
-                       "ftesywpao.com",
-                       "livenswhacked.com",
-                       "rkklrfqjvpe.com",
-                       "ghjlpclugjg.com",
-                       "iyiitjnhntnvcl.com",
-                       "juoyvreicje.com",
-                       "zkpydrudyaxq.com",
-                       "yamaexchange.com",
-                       "yzsknvbeggwza.com",
-                       "justestslacked.com",
-                       "zjdzkzkt.com",
-                       "nqvitcrts.com",
-                       "ntwkbc42.com",
-                       "fvpcsflnya.com",
-                       "kqulinyfwbkyef.com",
-                       "cloudfront.net",
-                       "lspukcllqwazhc.com"]
-            # Block the domain and all subdomains and paths
-            for domain in BLOCKED:
-                await context.route(f"**://{domain}/**", lambda route: route.abort())
-                await context.route(f"**://*.{domain}/**", lambda route: route.abort())
-
-            def handle_response(response):
-                logger.info(f"cloakbrowser:{response.url} with code:{response.status}")
-
-            page = await context.new_page()
-            page.on("response", handle_response)
-            add_extra_header = {
-                'Referer': f"{self._base_url}/",
-                'Origin': self._base_url
-            }
-            await page.set_extra_http_headers(add_extra_header)
-
-            pattern = re.compile("^" + re.escape(playlist_token_url_pattern))
-            async with page.expect_response(
-                lambda r: pattern.match(r.url) is not None and r.status == 200,
-                timeout=30000
-            ) as poll_token_url:
-                await page.goto(url)
-            token_found = await poll_token_url.value
-            self._cache["playlist_token_url"] = token_found.url
-            logger.info(f"playlist_token_url: {token_found.url}")
-
+                pattern = re.compile("^" + re.escape(playlist_token_url_pattern))
+                async with page.expect_response(
+                    lambda r: pattern.match(r.url) is not None and r.status == 200,
+                    timeout=30000
+                ) as poll_token_url:
+                    await page.goto(url)
+                token_found = await poll_token_url.value
+                self._cache["playlist_token_url"] = token_found.url
+                logger.info(f"playlist_token_url: {token_found.url}")
         except Exception as e:
             logger.info(f"Error: {e}")
         finally:
-            await pw.stop()
-            await self._session.post(f"{config.cdp_host}/fingerprint/12345/close")
             self._cf_verification_started = 0
             if (self._cache.get("playlist_token_url") == None):
                 logger.info("Cloudflare turnstile verification failed or timed out!")
