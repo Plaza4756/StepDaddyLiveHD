@@ -1,7 +1,9 @@
 # 🎉 Status
 ✅ Working fine. Report any issues.
 
-> ⚠️ **Important:** Latest DLHD backend changes require solving cloudflare turnstile non-interactive challenge before issueing playlist auth ticket. This is achieved using cloakbrowser sidecar container. Make sure to update `.env` and `docker-compose.yml` with latest changes before pulling the new container image.
+> ⚠️📣 **Important:** cf turnstile solver is now implemented using [Camoucat](https://github.com/daijro/camoucat/) and is included into the base image itself. Make sure to update `.env` and `docker-compose.yml` with latest changes before pulling the new container image. (Basically removing old cloakbrowser sidecar container related portion)
+
+> ⚠️ **Important:** Latest DLHD backend changes require solving cloudflare turnstile non-interactive challenge before issueing playlist auth ticket.
 ---
 
 # StepDaddyLiveHD 🚀
@@ -57,34 +59,6 @@ To locally build the container image for developement:
    ```bash
    docker compose -f docker-compose-dev.yml up -d --build
    ```
----
-
-## 🖥️ Local Installation
-
-1. Install Python 🐍 (tested with version 3.13).
-2. Clone the repository and navigate into the project directory:
-   ```bash
-   git clone https://github.com/Plaza4756/StepDaddyLiveHD
-   cd StepDaddyLiveHD
-   ```
-3. Create and activate a virtual environment:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # On Windows: venv\Scripts\activate
-   ```
-4. Install the dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
-5. Initialize Reflex:
-   ```bash
-   reflex init
-   ```
-6. Run the application in production mode:
-   ```bash
-   reflex run --env prod
-   ```
-
 ---
 
 ## ⚙️ Configuration

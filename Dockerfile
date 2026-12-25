@@ -39,13 +39,15 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
 # caddy, and .web/backend so the backend only evaluates stateful pages at startup.
 FROM docker.io/python:3.13-slim
 
-RUN apt-get update -y && apt-get install -y --no-install-recommends redis-server curl && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -y && apt-get install -y --no-install-recommends redis-server curl libgl1-mesa-dri libegl1 libpci3 && rm -rf /var/lib/apt/lists/*
 COPY --from=caddy:2 /usr/bin/caddy /usr/bin/caddy
 
 ARG PORT REFLEX_API_URL PROXY_CONTENT SOCKS5
 ENV PATH="/app/.venv/bin:$PATH" PORT=$PORT REFLEX_REDIS_URL=redis://localhost PYTHONUNBUFFERED=1
 ENV REFLEX_API_URL=${REFLEX_API_URL:-http://localhost:$PORT} PROXY_CONTENT=${PROXY_CONTENT:-TRUE} SOCKS5=${SOCKS5:-""} REFLEX_CHECK_LATEST_VERSION=FALSE
 ENV GRANIAN_WORKERS=1
+# Virtual X display (started by CMD) for headful browser sessions.
+ENV DISPLAY=:99 XVFB_SCREEN=1920x1080x24
 
 WORKDIR /app
 # The app user needs to own /app itself so reflex can create .states there.
@@ -53,15 +55,30 @@ WORKDIR /app
 # of which resolve to /app. PORT must stay above 1024 for the unprivileged bind.
 RUN adduser --disabled-password --gecos "" --home /app reflex && chown reflex /app
 COPY --chown=reflex --from=builder /app/.venv .venv
+# Firefox's system libraries, fonts and Xvfb, as listed by the installed Playwright.
+# The X socket directory must be created by root for the unprivileged Xvfb.
+RUN playwright install-deps firefox && rm -rf /var/lib/apt/lists/* && \
+  install -d -m 1777 /tmp/.X11-unix
+
+# Download the browser, GeoIP database and fingerprint model into the image, as
+# the app user so it can read and update them at runtime (under /app/.cache and
+# .venv).
+USER reflex
+RUN camoucat fetch
 COPY --chown=reflex --from=builder /app/.web/backend .web/backend
 COPY --from=builder /app/.web/build/client /srv
 COPY --chown=reflex . .
-USER reflex
 
 EXPOSE $PORT
 
 # Apply migrations before starting the backend; a failed migration stops the container.
-CMD if [ -d alembic ]; then reflex db migrate; fi && \
+# A restarted container can keep the old X lock, so it is removed before Xvfb
+# starts. The backend starts only once the display is ready.
+CMD rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 && \
+  { Xvfb "$DISPLAY" -screen 0 "$XVFB_SCREEN" -nolisten tcp & } && \
+  for i in $(seq 150); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.2; done && \
+  [ -S /tmp/.X11-unix/X99 ] && \
+  if [ -d alembic ]; then reflex db migrate; fi && \
   caddy start && \
   redis-server --daemonize yes && \
   exec reflex run --env prod --backend-only
