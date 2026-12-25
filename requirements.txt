@@ -3,4 +3,4 @@ curl-cffi==0.17.1
 python-dateutil==2.9.0.post0
 fastapi==0.168.4
 cryptography==50.0.2
-playwright==1.59.0
+camoucat[geoip]==0.5.12
