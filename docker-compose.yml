@@ -3,13 +3,13 @@ services:
     image: ghcr.io/plaza4756/step-daddy-live-hd:latest
     security_opt:
       - no-new-privileges=true
+    shm_size: "1g"
     environment:
       - PORT=${PORT}
       - REFLEX_API_URL=${REFLEX_API_URL}
       - PROXY_CONTENT=${PROXY_CONTENT}
       - SOCKS5=${SOCKS5}
       - REFLEX_BACKEND_PORT=${REFLEX_BACKEND_PORT}
-      - CDP_HOST=${CDP_HOST}
     ports:
       - "${PORT}:${PORT}"
     restart: always
@@ -20,13 +20,3 @@ services:
       test: curl -f http://127.0.0.1:${PORT}/playlist || exit 1
       interval: 60s
       retries: 3
-      
-  cloakbrowser:
-    image: docker.io/cloakhq/cloakbrowser:0.5.11
-    command: cloakserve
-    restart: unless-stopped
-    security_opt:
-      - no-new-privileges=true
-    # ports:
-    #   - "127.0.0.1:9222:9222"
-    container_name: cloakbrowser
