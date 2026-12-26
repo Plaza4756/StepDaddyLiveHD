@@ -3,7 +3,7 @@ import asyncio
 from StepDaddyLiveHD.step_daddy import StepDaddy, Channel
 from fastapi import Response, status, FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
-from .utils import urlsafe_base64_decode, unwrap_now
+from .utils import urlsafe_base64_decode, unwrap, GifTSDecoder, NotStreamable
 from urllib.parse import quote, urlparse
 import random
 import curl_cffi.requests
@@ -41,78 +41,93 @@ async def key(url: str, host: str):
 
 @fastapi_app.get("/content/{path}/{host}")
 async def content(path: str, host: str):
+    upstream = None
+
+    async def close():
+        nonlocal upstream
+        if upstream is not None:
+            ctx, upstream = upstream, None
+            await ctx.__aexit__(None, None, None)
+
     try:
         host = step_daddy.content_url(host)
         headers = step_daddy._headers(referer=host)
-        async with step_daddy._session.stream(
-                "GET", step_daddy.content_url(path), headers=headers) as response:
-            if response.status_code != 200:
-                return JSONResponse(
-                    content={
-                        "error": f"Upstream status code: {response.status_code}",
-                        "url": f"{response.url}",
-                        "details": f"{response.text[:200]}"
-                    },
-                    status_code=response.status_code
-                )
 
-            # ----------------------------------------------------------
-            # Encoded media segment
-            #
-            # We need the complete segment because the PNG/WebP
-            # structure cannot necessarily be decoded incrementally.
-            # ----------------------------------------------------------
+        ctx = step_daddy._session.stream(
+            "GET", step_daddy.content_url(path), headers=headers)
+        response = await ctx.__aenter__()
+        upstream = ctx
 
-            encoded = bytearray()
-
-            async for chunk in response.aiter_content(
-                chunk_size= 64 * 1024
-            ):
-                encoded.extend(chunk)
-
-            try:
-                ts = unwrap_now(bytes(encoded))
-
-            except Exception as exc:
-                return JSONResponse(
-                    content={
-                        "error": "Unable to decode media segment",
-                        "details": str(exc),
-                    },
-                    status_code=502,
-                )
-
-            # ----------------------------------------------------------
-            # Send MPEG-TS downstream
-            # ----------------------------------------------------------
-
-            async def ts_stream():
-                chunk_size = 64 * 1024
-
-                for offset in range(
-                    0,
-                    len(ts),
-                    chunk_size,
-                ):
-                    yield ts[offset:offset + chunk_size]
-
-            return StreamingResponse(
-                ts_stream(),
-                media_type="video/mp2t",
-                headers={
-                    "Content-Length": str(len(ts)),
-                    "Cache-Control": "no-cache",
+        if response.status_code != 200:
+            details = (await response.atext())[:200]
+            await close()
+            return JSONResponse(
+                content={
+                    "error": f"Upstream status code: {response.status_code}",
+                    "url": f"{response.url}",
+                    "details": details,
                 },
+                status_code=response.status_code,
             )
+
+        async def decode():
+            decoder = GifTSDecoder()
+            chunks = response.aiter_content()
+            raw = bytearray()       # kept only until the first output
+            started = False
+            try:
+                async for chunk in chunks:
+                    if not started:
+                        raw += chunk
+                    # LZW is CPU-bound, so keep it off the event loop
+                    ts = await asyncio.to_thread(decoder.feed, chunk)
+                    if ts:
+                        started, raw = True, None
+                        yield ts
+                    if decoder.done:
+                        break
+                decoder.finish()
+            except NotStreamable:
+                # Not a GIF: buffer it, as before
+                async for chunk in chunks:
+                    raw += chunk
+                yield await asyncio.to_thread(unwrap, bytes(raw))
+
+        body = decode()
+
+        # Decode the first piece now, so failures can still return a 502
+        try:
+            first = await anext(body)
+        except Exception as exc:
+            await close()
+            return JSONResponse(
+                content={"error": "Unable to decode media segment",
+                         "details": str(exc)},
+                status_code=502,
+            )
+
+        async def ts_stream():
+            try:
+                yield first
+                async for ts in body:
+                    yield ts
+            finally:
+                await close()
+
+        return StreamingResponse(
+            ts_stream(),
+            media_type="video/mp2t",
+            headers={"Cache-Control": "no-cache"},
+        )
     except Exception as e:
+        await close()
         return JSONResponse(
             content={
                 "error": "An internal server error occurred during content proxying.",
-                "details": str(e)
+                "details": str(e),
             },
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
-
 
 async def update_channels():
     while True:

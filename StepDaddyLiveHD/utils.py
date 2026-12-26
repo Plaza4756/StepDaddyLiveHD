@@ -105,6 +105,9 @@ class UnwrapError(ValueError):
     pass
 
 
+class NotStreamable(UnwrapError):
+    """Not a GIF. Raised before any output is produced"""
+
 def _looks_like_ts(d):
     return len(d) > PACKET and d[0] == SYNC and d[PACKET] == SYNC
 
@@ -121,113 +124,209 @@ def _length_prefixed_gzip(buf, marker):
     return out if out[:1] == b"G" else None
 
 
-# ---------- GIF ----------
-def _gif_lzw(min_size, data, limit):
-    clear, end = 1 << min_size, (1 << min_size) + 1
-    base = [bytes([i & 0xFF]) for i in range(clear)] + [None, None]
-    table, width, prev = base[:], min_size + 1, None
-    out, bits, nbits, pos = bytearray(), 0, 0, 0
-    while len(out) < limit:
-        while nbits < width and pos < len(data):
-            bits |= data[pos] << nbits
-            nbits += 8
-            pos += 1
-        if nbits < width:
-            break
-        code = bits & ((1 << width) - 1)
-        bits >>= width
-        nbits -= width
-        if code == end:
-            break
-        if code == clear:
-            table, width, prev = base[:], min_size + 1, None
-            continue
-        if prev is None:
-            if code >= len(table) or table[code] is None:
-                break
-            prev = table[code]
-            out += prev
-            continue
-        if code < len(table) and table[code] is not None:
-            entry = table[code]
-        elif code == len(table):
-            entry = prev + prev[:1]
-        else:
-            break
-        out += entry
-        table.append(prev + entry[:1])
-        if len(table) == 1 << width and width < 12:
-            width += 1
-        prev = entry
-    return bytes(out[:limit])
+# ---------- GIF (incremental) ----------
+_ESCAPE = re.compile(rb"\xff(.)", re.S)
+_UNESCAPE = {b"\x01": b"\xff", b"\x02": b"\x31"}
 
 
-def _gif_pixels(b):
-    if len(b) < 14 or b[:6] not in (b"GIF87a", b"GIF89a"):
-        return None
-    pos, gct = 13, None
-    if b[10] & 0x80:
-        n = 3 << ((b[10] & 7) + 1)
-        gct, pos = b[pos:pos + n], pos + n
+class GifTSDecoder:
+    def __init__(self):
+        self.done = False               # True once the whole payload is out
+        self._in = bytearray()          # unparsed GIF bytes
+        self._state = self._header
+        self._gct = None
+        self._carry = b""               # unpaired 0xFF escape byte
+        self._head = bytearray()        # unescaped bytes before the payload
+        self._left = None               # gzip bytes still expected
+        self._gz = zlib.decompressobj(wbits=31)
+        self._started = False
+        self._hold = None               # pixels of an interlaced frame
 
-    def sub_blocks(p):
-        parts = []
-        while p < len(b):
-            n = b[p]
-            p += 1
-            if not n:
-                break
-            parts.append(b[p:p + n])
-            p += n
-        return b"".join(parts), p
+    def feed(self, chunk: bytes) -> bytes:
+        self._in += chunk
+        out = []
+        while not self.done and self._state(out):
+            pass
+        return b"".join(out)
 
-    while pos < len(b):
-        tag = b[pos]
-        pos += 1
-        if tag == 0x21:                      # extension block: skip
-            _, pos = sub_blocks(pos + 1)
-            continue
-        if tag != 0x2C:                      # trailer or unknown
-            return None
-        w, h = struct.unpack_from("<HH", b, pos + 4)
-        flags = b[pos + 8]
-        pos += 9
-        palette = gct
-        if flags & 0x80:
-            n = 3 << ((flags & 7) + 1)
-            palette, pos = b[pos:pos + n], pos + n
+    def finish(self):
+        if not self.done:
+            raise UnwrapError("segment ended before the TS payload was complete")
+
+    # ---- GIF structure; each step returns False if it needs more bytes ----
+    def _take(self, n):
+        data = bytes(self._in[:n])
+        del self._in[:n]
+        return data
+
+    def _header(self, out):
+        b = self._in
+        if len(b) < 13:
+            return False
+        if bytes(b[:6]) not in (b"GIF87a", b"GIF89a"):
+            raise NotStreamable("not a GIF")
+        n = 3 << ((b[10] & 7) + 1) if b[10] & 0x80 else 0
+        if len(b) < 13 + n:
+            return False
+        self._gct = bytes(b[13:13 + n])
+        self._take(13 + n)
+        self._state = self._block
+        return True
+
+    def _block(self, out):
+        b = self._in
+        if not b:
+            return False
+        if b[0] == 0x21:                              # extension
+            if len(b) < 2:
+                return False
+            self._take(2)
+            self._state = self._skip
+            return True
+        if b[0] != 0x2C:
+            raise UnwrapError("no image in GIF")
+        if len(b) < 10:
+            return False
+        w, h, flags = struct.unpack_from("<HHB", b, 5)
+        n = 3 << ((flags & 7) + 1) if flags & 0x80 else 0
+        if len(b) < 11 + n:
+            return False
+        palette = bytes(b[10:10 + n]) if n else self._gct
         if not palette:
-            return None
-        min_size = b[pos]
-        data, _ = sub_blocks(pos + 1)
-        idx = _gif_lzw(min_size, data, w * h)
-        if len(idx) < w * h:
-            return None
-        if flags & 0x40:                     # de-interlace
-            fixed, src = bytearray(w * h), 0
-            for start, step in ((0, 8), (4, 8), (2, 4), (1, 2)):
-                for y in range(start, h, step):
-                    fixed[y * w:(y + 1) * w] = idx[src:src + w]
-                    src += w
-            idx = fixed
-        return bytes(palette[i * 3] if i * 3 < len(palette) else 0 for i in idx)
-    return None
+            raise UnwrapError("GIF has no palette")
+        self._red = palette[::3].ljust(256, b"\0")    # pixel index -> byte
+        self._pixels, self._w, self._h = w * h, w, h
+        if flags & 0x40:                              # interlaced
+            self._hold = bytearray()
+        self._init_lzw(b[10 + n])
+        self._take(11 + n)
+        self._state = self._data
+        return True
+
+    def _skip(self, out):
+        b = self._in
+        if not b or len(b) < 1 + b[0]:
+            return False
+        if not self._take(1 + b[0])[0]:
+            self._state = self._block
+        return True
+
+    def _data(self, out):
+        b, pos, parts = self._in, 0, []
+        ended = False
+        while pos < len(b):
+            n = b[pos]
+            if not n:
+                ended = True
+                break
+            if pos + 1 + n > len(b):
+                break
+            parts.append(bytes(b[pos + 1:pos + 1 + n]))
+            pos += 1 + n
+        del b[:pos]
+        if parts:
+            self._pixels_out(self._lzw(b"".join(parts)), out)
+        if ended and not self.done:
+            raise UnwrapError("image data ended before the TS payload")
+        return False
+
+    def _pixels_out(self, idx, out):
+        if self._hold is not None:
+            # Interlaced rows arrive out of order, so wait for the whole frame
+            self._hold += idx
+            if self._pixels:
+                return
+            idx, self._hold = self._deinterlace(self._hold), None
+        self._payload(idx.translate(self._red), out)
+
+    def _deinterlace(self, idx):
+        w, fixed, src = self._w, bytearray(len(idx)), 0
+        for start, step in ((0, 8), (4, 8), (2, 4), (1, 2)):
+            for y in range(start, self._h, step):
+                fixed[y * w:(y + 1) * w] = idx[src:src + w]
+                src += w
+        return bytes(fixed)
+
+    # ---- LZW ----
+    def _init_lzw(self, min_size):
+        self._min, self._clear = min_size, 1 << min_size
+        self._base = [bytes([i & 0xFF]) for i in range(self._clear)] + [None, None]
+        self._table, self._width, self._prev = self._base[:], min_size + 1, None
+        self._bits = self._nbits = 0
+
+    def _lzw(self, data):
+        out = bytearray()
+        clear, table, width, prev = self._clear, self._table, self._width, self._prev
+        bits, nbits = self._bits, self._nbits
+        for byte in data:
+            bits |= byte << nbits
+            nbits += 8
+            while nbits >= width:
+                code = bits & ((1 << width) - 1)
+                bits >>= width
+                nbits -= width
+                if code == clear:
+                    table, width, prev = self._base[:], self._min + 1, None
+                    continue
+                if code == clear + 1:                 # end of information
+                    nbits = -1 << 30                  # ignore what follows
+                    break
+                size = len(table)
+                if code < size:
+                    entry = table[code]
+                elif code == size and prev is not None:
+                    entry = prev + prev[:1]
+                else:
+                    raise UnwrapError("corrupt LZW data")
+                out += entry
+                if prev is not None:
+                    table.append(prev + entry[:1])
+                    if size + 1 == 1 << width and width < 12:
+                        width += 1
+                prev = entry
+        self._table, self._width, self._prev = table, width, prev
+        self._bits, self._nbits = bits, nbits
+        take = min(len(out), self._pixels)
+        self._pixels -= take
+        return bytes(out[:take])
+
+    # ---- unescape -> find marker -> gunzip ----
+    def _payload(self, px, out):
+        data = self._carry + px
+        run = len(data) - len(data.rstrip(b"\xff"))
+        self._carry = b""
+        if run % 2 and self._pixels:                  # pair split across chunks
+            data, self._carry = data[:-1], b"\xff"
+        data = _ESCAPE.sub(lambda m: _UNESCAPE.get(m[1], m[1]), data)
+
+        if self._left is None:
+            self._head += data
+            pos = self._head.find(TGIF)
+            if pos < 0 or len(self._head) < pos + 12:
+                return
+            self._left = struct.unpack_from(">I", self._head, pos + 8)[0]
+            data = bytes(self._head[pos + 12:])
+            self._head = None
+
+        data = data[:self._left]
+        self._left -= len(data)
+        ts = self._gz.decompress(data)
+        if ts:
+            if not self._started and ts[0] != 0x47:
+                raise UnwrapError("payload is not MPEG-TS")
+            self._started = True
+            out.append(ts)
+        if not self._left:
+            if not self._gz.eof or not self._started:
+                raise UnwrapError("incomplete gzip payload")
+            self.done = True
 
 
 def _gif_ts(b):
-    px = _gif_pixels(b)
-    if not px:
-        return None
-    # Undo escaping: FF 01 -> FF, FF 02 -> 31, FF xx -> xx
-    out, i = bytearray(), 0
-    while i < len(px):
-        v = px[i]
-        if v == 0xFF and i + 1 < len(px):
-            i += 1
-            v = {1: 0xFF, 2: 0x31}.get(px[i], px[i])
-        out.append(v)
-        i += 1
-    return _length_prefixed_gzip(bytes(out), TGIF)
+    decoder = GifTSDecoder()
+    ts = decoder.feed(b)
+    decoder.finish()
+    return ts
 
 
 # ---------- WebP ----------
@@ -318,12 +417,9 @@ def _png_rgb(b):
 
 
 # ---------- dispatcher ----------
-def unwrap_now(b: bytes) -> bytes:
+def unwrap(b: bytes) -> bytes:
     if len(b) >= 6 and b[:4] == b"GIF8":
-        ts = _gif_ts(b)
-        if ts:
-            return ts
-        raise UnwrapError("TS payload not found")
+        return _gif_ts(b)
 
     ts = _webp_exif_ts(b)
     if ts:
