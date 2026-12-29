@@ -43,7 +43,7 @@ class StepDaddy:
             self._meta = json.load(f)
         self._cache = {}  # To cache server url
         self._cf_verification_started = 0
-        self._ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+        self._ua = "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
 
     def _headers(self, referer: str = None, origin: str = None):
         if referer is None:
@@ -149,7 +149,7 @@ class StepDaddy:
                 if (self._cf_verification_started == 0) and (self._cache.get("playlist_token_url") == None):
                     nav_task = asyncio.create_task(self.cf_turnstile_pass(url, playlist_token_url_pattern))
 
-                for i in range(11):
+                for i in range(13):
                     if (self._cache.get("playlist_token_url") != None):
                         break
                     await asyncio.sleep(1)
@@ -213,7 +213,7 @@ class StepDaddy:
         try:
             self._cf_verification_started = 1
             logger.info("Cloudflare turnstile verification started...")
-            async with AsyncCamoucat(headless="virtual", os="windows", i_know_what_im_doing=True) as browser:
+            async with AsyncCamoucat(headless=True, geoip=True, os="linux") as browser:
                 def handle_response(response):
                     logger.info(f"Camoucat:{response.url} with code:{response.status}")
                 page = await browser.new_page()
