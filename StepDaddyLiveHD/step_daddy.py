@@ -146,20 +146,17 @@ class StepDaddy:
 
                 self._cache["m3u8_playlist_src"] = m3u8_playlist_src
                 
-                if (self._cf_verification_started == 0) and (self._cache.get("playlist_token_url") == None):
+                if (self._cf_verification_started == 0):
                     nav_task = asyncio.create_task(self.cf_turnstile_pass(url, playlist_token_url_pattern))
 
                 for i in range(13):
                     if (self._cache.get("playlist_token_url") != None):
+                        await self.get_m3u8_playlist_token(self._cache["playlist_token_url"], source_url)
+                        m3u8_playlist_url = self._cache["m3u8_playlist_url"]
                         break
                     await asyncio.sleep(1)
 
-                #get playlist-token
-                await self.get_m3u8_playlist_token(self._cache["playlist_token_url"], source_url)
-                
                 self._cache["source_url"] = source_url
-                m3u8_playlist_url = self._cache["m3u8_playlist_url"]
-                self._cache["channel"] = channel_id
 
             except Exception as e:
                 logger.info(f"Error: {e}")
@@ -196,6 +193,9 @@ class StepDaddy:
                 line = f"{
                     config.api_url}/content/{encrypt(line)}/{encrypt(source_url)}"
             m3u8_data += line + "\n"
+        if ((self._cache.get("m3u8_playlist_url") != None) and (self._cache.get("aes_key") != None)):
+            self._cache["channel"] = channel_id
+            self._cf_verification_started = 0
         return m3u8_data
 
     async def key(self, url: str, host: str):
@@ -213,7 +213,12 @@ class StepDaddy:
         try:
             self._cf_verification_started = 1
             logger.info("Cloudflare turnstile verification started...")
-            async with AsyncCamoucat(headless=True, geoip=True, os="linux") as browser:
+            async with AsyncCamoucat(
+                headless=True,
+                geoip=True,
+                telemetry=False,
+                canvas_noise=True,
+            ) as browser:
                 def handle_response(response):
                     logger.info(f"Camoucat:{response.url} with code:{response.status}")
                 page = await browser.new_page()
@@ -232,10 +237,12 @@ class StepDaddy:
                 logger.info(f"playlist_token_url: {token_found.url}")
         except Exception as e:
             logger.info(f"Error: {e}")
-        finally:
             self._cf_verification_started = 0
+        finally:
             if (self._cache.get("playlist_token_url") == None):
                 logger.info("Cloudflare turnstile verification failed or timed out!")
+            else:
+                logger.info("Cloudflare turnstile verification is successfull!")
 
     async def get_m3u8_playlist_token(self, token_url: str, source_url: str):
         current_ts = int(time.time())
