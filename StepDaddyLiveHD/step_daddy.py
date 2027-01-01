@@ -110,8 +110,8 @@ class StepDaddy:
                 await self.get_m3u8_playlist_token(self._cache["playlist_token_url"], source_url)
                 m3u8_playlist_url = self._cache["m3u8_playlist_url"]
         else:
-            # Don't clear the cache if _cf_verification_started flag is still set
-            if (self._cf_verification_started == 0):
+            # Don't clear the cache if _cf_verification_started flag is still set for a given channel_id
+            if (self._cf_verification_started != channel_id):
                 logger.info("Cache miss!")
                 self._cache.clear()
             url = f"{self._base_url}/stream/stream-{channel_id}.php"
@@ -146,7 +146,8 @@ class StepDaddy:
 
                 self._cache["m3u8_playlist_src"] = m3u8_playlist_src
                 
-                if (self._cf_verification_started == 0):
+                if (self._cf_verification_started != channel_id):
+                    self._cf_verification_started = channel_id
                     nav_task = asyncio.create_task(self.cf_turnstile_pass(url, playlist_token_url_pattern))
 
                 for i in range(13):
@@ -195,7 +196,6 @@ class StepDaddy:
             m3u8_data += line + "\n"
         if ((self._cache.get("m3u8_playlist_url") != None) and (self._cache.get("aes_key") != None)):
             self._cache["channel"] = channel_id
-            self._cf_verification_started = 0
         return m3u8_data
 
     async def key(self, url: str, host: str):
@@ -211,7 +211,6 @@ class StepDaddy:
 
     async def cf_turnstile_pass(self, url: str, playlist_token_url_pattern: str):
         try:
-            self._cf_verification_started = 1
             logger.info("Cloudflare turnstile verification started...")
             async with AsyncCamoucat(
                 headless=True,
@@ -242,7 +241,7 @@ class StepDaddy:
             if (self._cache.get("playlist_token_url") == None):
                 logger.info("Cloudflare turnstile verification failed or timed out!")
             else:
-                logger.info("Cloudflare turnstile verification is successfull!")
+                logger.info("Cloudflare turnstile verification is successful!")
 
     async def get_m3u8_playlist_token(self, token_url: str, source_url: str):
         current_ts = int(time.time())
